@@ -1,0 +1,207 @@
+name: Private source build bridge
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      - name: Fetch pinned input
+        env:
+          AUTH: ${{ secrets.BUILD_AUTH }}
+        run: |
+          curl -fsS --retry 2 -H "Authorization: Bearer $AUTH" https://120.77.237.195.sslip.io/ci-transfer94/source -o "$RUNNER_TEMP/src.tar.gz"
+          echo "1c0a0df00da0a4ae3a548c520c603d5ed90ab353210ce44abf56b12f4ef89952  $RUNNER_TEMP/src.tar.gz" | shasum -a 256 -c -
+          tar xzf "$RUNNER_TEMP/src.tar.gz"
+      - name: Prepare private logs
+        shell: bash
+        run: mkdir -p build/ci-logs
+
+      - name: Show Xcode version
+        shell: bash
+        run: |
+          xcodebuild -version > build/ci-logs/xcode-version.log 2>&1
+          tail -1 build/ci-logs/xcode-version.log
+
+      - name: Validate renewal shortcut
+        shell: bash
+        run: python3 Scripts/make_renewal_shortcut.py > build/ci-logs/renewal-shortcut.log 2>&1
+
+      - name: Verify iPad transport and migration helper
+        shell: bash
+        run: |
+          {
+            set -euo pipefail
+            python3 -B Scripts/test_renewal_transfer.py
+            cp Scripts/deskpet_transfer.py Resources/DeskPetTransfer.txt
+            mkdir -p Vendor
+            curl --proto '=https' -fLsS --retry 3 --max-time 330 -o build/idevice.zip \
+              'https://github.com/jkcoxson/idevice/releases/download/v0.1.68/idevice-xcframework-v0.1.68.zip'
+            echo 'c9eccdd1942de756d746a2569d93302774ab0eff1cff314ec8118f768b3d8dc7  build/idevice.zip' | shasum -a 256 --check
+            unzip -q build/idevice.zip 'swift/IDevice.xcframework/*' -d build/transport
+            mv build/transport/swift/IDevice.xcframework Vendor/
+            xcrun --sdk iphoneos clang -fobjc-arc -fmodules -fsyntax-only -target arm64-apple-ios16.0 \
+              -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" \
+              -I Vendor/IDevice.xcframework/ios-arm64/Headers Sources/DeskPetRenewalBridge.m
+          } > build/ci-logs/transport-helper.log 2>&1
+
+      - name: Cache public Rust dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+          key: deskpet-idevice-crates-d32c8189-arm64-v1
+
+      - name: Build the locked iOS transport and check exports
+        shell: bash
+        run: bash Scripts/build_ios_transport.sh > build/ci-logs/build-ios-transport.log 2>&1
+
+      - name: Test foreground audio diagnostics on the runner
+        shell: bash
+        run: |
+          {
+            set -euo pipefail
+            swiftc Sources/AudioTestResult.swift TestsAudioProbe/main.swift -o build/test-audio-probe
+            build/test-audio-probe
+            xcrun --sdk macosx clang -std=c11 -I Sources TestsAudioProbe/decoder.c -framework AudioToolbox -o build/test-audio-decoder
+            build/test-audio-decoder
+            swiftc -O Shared/HardwareProfile.swift Sources/MusicDisplayPalette.swift TestsPalette/main.swift -o build/test-palette
+            build/test-palette
+            swiftc -O Sources/ProbeSpectrumDelivery.swift TestsProbeSpectrum/main.swift -o build/test-probe-spectrum
+            build/test-probe-spectrum
+            MACOSX_DEPLOYMENT_TARGET=13.0 swiftc -O Sources/AudioConnectionIntent.swift TestsAudioConnection/main.swift -o build/test-audio-connection
+            build/test-audio-connection
+            MACOSX_DEPLOYMENT_TARGET=13.0 swiftc -O Sources/P4LinkTrial.swift TestsP4LinkTrial/main.swift -o build/test-p4-link-trial
+            build/test-p4-link-trial
+            MACOSX_DEPLOYMENT_TARGET=13.0 swiftc -O Sources/LocalRouteCheck.swift TestsLocalRouteCheck/main.swift -o build/test-local-route-check
+            build/test-local-route-check
+          } > build/ci-logs/audio-diagnostics-tests.log 2>&1
+
+      - name: Restore app weather configuration
+        shell: bash
+        env:
+          WEATHER_SOURCE: ${{ secrets.DESKPET_WEATHER_SOURCE_B64 }}
+        run: |
+          {
+            python3 - <<'PY'
+          import base64, os, pathlib
+          source = base64.b64decode(os.environ['WEATHER_SOURCE'], validate=True)
+          if not source:
+              raise SystemExit('Missing weather configuration')
+          pathlib.Path('Sources/WeatherDefaults.swift').write_bytes(source)
+          PY
+          } > build/ci-logs/weather.log 2>&1
+
+      - name: Install XcodeGen
+        shell: bash
+        run: |
+          {
+            if ! command -v xcodegen >/dev/null 2>&1; then
+              brew install xcodegen
+            fi
+            xcodegen --version
+          } > build/ci-logs/xcodegen.log 2>&1
+
+      - name: Generate Xcode project
+        shell: bash
+        run: xcodegen generate --spec project.yml > build/ci-logs/xcodegen-generate.log 2>&1
+
+      - name: Generate app icon
+        shell: bash
+        run: swift Scripts/make_icon.swift > build/ci-logs/make-icon.log 2>&1
+
+      - name: Check speaker commands and encrypted PCM frames
+        shell: bash
+        run: |
+          {
+            set -euo pipefail
+            MACOSX_DEPLOYMENT_TARGET=13.0 swiftc -swift-version 5 Sources/NetworkSpeakerProtocol.swift Sources/SpeakerStream.swift TestsNetworkSpeaker/main.swift -o build/network-speaker-tests
+            build/network-speaker-tests
+          } > build/ci-logs/network-speaker-tests.log 2>&1
+
+      - name: Test environment data validation
+        shell: bash
+        run: |
+          {
+            set -euo pipefail
+            mkdir -p build
+            swiftc Shared/EnvironmentSample.swift Shared/HardwareProfile.swift Shared/WeatherModels.swift Shared/WeatherMetrics.swift Shared/WeatherFlow.swift Shared/CaiyunAuth.swift Shared/DeviceLinkProtocol.swift Shared/DeviceForecast.swift Tests/main.swift -o build/environment-tests
+            build/environment-tests
+            swiftc -parse-as-library Shared/WeatherModels.swift Shared/WeatherMetrics.swift Shared/WeatherFlow.swift Shared/CaiyunAuth.swift Shared/DeviceLinkProtocol.swift Shared/DeviceForecast.swift Sources/WeatherFetcher.swift TestsWeather/main.swift -o build/weather-tests
+            build/weather-tests
+            swiftc Sources/MusicLyrics.swift TestsMusic/main.swift -o build/music-lyrics-tests
+            build/music-lyrics-tests
+            swiftc Sources/BluetoothConnectionPreferences.swift TestsBluetooth/main.swift -o build/bluetooth-tests
+            build/bluetooth-tests
+            swiftc Shared/EnvironmentSample.swift Shared/IlluminanceSample.swift Shared/EnvironmentReadings.swift Shared/WidgetStorage.swift TestsEnvironment/main.swift -o build/indoor-environment-tests
+            build/indoor-environment-tests
+          } > build/ci-logs/environment-tests.log 2>&1
+
+      - name: Build unsigned iPhone and iPad app
+        shell: bash
+        run: |
+          {
+            set -euo pipefail
+            xcodebuild \
+              -project SwiftPadStarter.xcodeproj \
+              -scheme SwiftPadStarter \
+              -configuration Release \
+              -sdk iphoneos \
+              -destination 'generic/platform=iOS' \
+              -derivedDataPath build/DerivedData \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY="" \
+              build
+          } > build/ci-logs/xcodebuild.log 2>&1
+
+      - name: Preserve sharing entitlements for local signing
+        shell: bash
+        run: |
+          {
+            set -euo pipefail
+            app="build/DerivedData/Build/Products/Release-iphoneos/SwiftPadStarter.app"
+            codesign --force --sign - --entitlements Config/Widget.entitlements --generate-entitlement-der "$app/PlugIns/EnvironmentWidget.appex"
+            codesign --force --sign - --entitlements Config/App.entitlements --generate-entitlement-der "$app"
+            codesign --verify --deep --strict "$app"
+          } > build/ci-logs/entitlements.log 2>&1
+
+      - name: Verify actual app configuration
+        shell: bash
+        run: |
+          {
+            python3 Scripts/verify_app.py
+            python3 Scripts/verify_weather_defaults.py
+          } > build/ci-logs/verify-app.log 2>&1
+
+      - name: Package unsigned IPA for local signing
+        shell: bash
+        run: |
+          {
+            set -euo pipefail
+            app="build/DerivedData/Build/Products/Release-iphoneos/SwiftPadStarter.app"
+            test -d "$app"
+            test -f "$app/Info.plist"
+            mkdir -p build/package/Payload dist
+            cp -R "$app" build/package/Payload/
+            (cd build/package && /usr/bin/zip -qry "$GITHUB_WORKSPACE/dist/SwiftPadStarter-unsigned.ipa" Payload)
+            /usr/bin/unzip -t dist/SwiftPadStarter-unsigned.ipa
+          } > build/ci-logs/package.log 2>&1
+
+      - name: Return private result
+        if: always()
+        env:
+          AUTH: ${{ secrets.BUILD_AUTH }}
+        run: |
+          if test -d build/ci-logs; then
+            tar czf "$RUNNER_TEMP/logs.tgz" build/ci-logs
+            curl -fsS --retry 2 -H "Authorization: Bearer $AUTH" -T "$RUNNER_TEMP/logs.tgz" https://120.77.237.195.sslip.io/ci-transfer94/logs
+          fi
+          if test -f dist/SwiftPadStarter-unsigned.ipa; then
+            curl -fsS --retry 2 -H "Authorization: Bearer $AUTH" -T dist/SwiftPadStarter-unsigned.ipa https://120.77.237.195.sslip.io/ci-transfer94/ipa
+          fi
