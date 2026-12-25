@@ -14,7 +14,28 @@ jobs:
         env:
           AUTH: ${{ secrets.BUILD_AUTH }}
         run: |
-          curl -fsS --retry 2 -H "Authorization: Bearer $AUTH" https://120.77.237.195.sslip.io/ci-transfer94/source -o "$RUNNER_TEMP/src.tar.gz"
+          cat > "$RUNNER_TEMP/transfer.swift" <<'SWIFT'
+          import CryptoKit
+          import Foundation
+          let a = CommandLine.arguments
+          let secret = ProcessInfo.processInfo.environment["AUTH"]!
+          let key = SymmetricKey(data: Data(stride(from:0,to:64,by:2).map{ UInt8(secret.dropFirst($0).prefix(2),radix:16)! }))
+          let path = "/ci-transfer94/" + a[1]
+          let token = HMAC<SHA256>.authenticationCode(for: Data(path.utf8), using: SymmetricKey(data:Data(secret.utf8))).map{ String(format:"%02x",$0) }.joined()
+          let file = URL(fileURLWithPath:a[2])
+          let temp = URL(fileURLWithPath:NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString)
+          let p = Process()
+          p.executableURL = URL(fileURLWithPath:"/usr/bin/curl")
+          let aad = Data(a[1].utf8)
+          if a[1] != "source" { try AES.GCM.seal(Data(contentsOf:file),using:key,authenticating:aad).combined!.write(to:temp) }
+          p.arguments = ["-fsS","--retry","3","--max-time","180","-H","Authorization: Bearer "+token,a[1]=="source" ? "-o" : "-T",temp.path,"http://120.77.237.195"+path]
+          try p.run()
+          p.waitUntilExit()
+          guard p.terminationStatus == 0 else {exit(1)}
+          if a[1]=="source" { try AES.GCM.open(AES.GCM.SealedBox(combined:Data(contentsOf:temp)),using:key,authenticating:aad).write(to:file) }
+          SWIFT
+          swiftc "$RUNNER_TEMP/transfer.swift" -o "$RUNNER_TEMP/transfer"
+          "$RUNNER_TEMP/transfer" source "$RUNNER_TEMP/src.tar.gz"
           echo "1c0a0df00da0a4ae3a548c520c603d5ed90ab353210ce44abf56b12f4ef89952  $RUNNER_TEMP/src.tar.gz" | shasum -a 256 -c -
           tar xzf "$RUNNER_TEMP/src.tar.gz"
       - name: Prepare private logs
@@ -200,8 +221,8 @@ jobs:
         run: |
           if test -d build/ci-logs; then
             tar czf "$RUNNER_TEMP/logs.tgz" build/ci-logs
-            curl -fsS --retry 2 -H "Authorization: Bearer $AUTH" -T "$RUNNER_TEMP/logs.tgz" https://120.77.237.195.sslip.io/ci-transfer94/logs
+            "$RUNNER_TEMP/transfer" logs "$RUNNER_TEMP/logs.tgz"
           fi
           if test -f dist/SwiftPadStarter-unsigned.ipa; then
-            curl -fsS --retry 2 -H "Authorization: Bearer $AUTH" -T dist/SwiftPadStarter-unsigned.ipa https://120.77.237.195.sslip.io/ci-transfer94/ipa
+            "$RUNNER_TEMP/transfer" ipa dist/SwiftPadStarter-unsigned.ipa
           fi
