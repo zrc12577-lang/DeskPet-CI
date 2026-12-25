@@ -1,0 +1,13 @@
+name: Verify Apple SDK
+on: workflow_dispatch
+permissions: {}
+jobs:
+  sdk:
+    runs-on: xcode-27
+    timeout-minutes: 5
+    steps:
+      - run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          echo 'import ScreenCaptureKit' > "$RUNNER_TEMP/check.swift"
+          xcrun --sdk iphoneos swiftc -target arm64-apple-ios27.0 -typecheck "$RUNNER_TEMP/check.swift"
